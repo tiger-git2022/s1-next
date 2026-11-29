@@ -88,6 +88,16 @@ abstract class BaseRecyclerViewFragment<D> : LibBaseRecyclerViewFragment<D>() {
         }
     }
 
+    override fun onLoad(loading: Int) {
+        // Fork: 手动下拉刷新/点击重试时清空安全验证取消冷却，允许立即再次弹出验证页
+        if (loading == LoadingViewModel.LOADING_SWIPE_REFRESH ||
+            loading == LoadingViewModel.LOADING_PULL_UP_TO_REFRESH
+        ) {
+            App.appComponent.wafVerifier.clearCancelCooldown()
+        }
+        super.onLoad(loading)
+    }
+
     /**
      * Subclass can override this in order to provider different
      * layout for [LoadingViewModelBindingDelegate].

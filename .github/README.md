@@ -27,6 +27,7 @@
   - 夜间模式用深灰玻璃（顶栏颜色本身接近黑色，叠在深色内容上看不出玻璃）。
   - 「设置 → 玻璃效果」里可以调模糊度（0–40dp，默认 12），以及顶栏和状态栏的不透明度，白天和夜间分开设（顶栏默认白天 60%、夜间 20%，状态栏默认白天 40%、夜间 20%，0 为纯模糊），改完立即生效。
 - **App 内检查更新**：「设置 → 检查更新」原来打开的是官方版的下载页，现在检查本仓库 Releases 里的最新版本（读取 `update.json`），有新版本就显示更新内容，点「下载」用浏览器下载 APK，覆盖安装。
+- **应用内安全验证（阿里云 ESA / WAF）**：当论坛返回阿里云 ESA 人机滑块等安全验证页时，自动弹出应用内 WebView 让用户手动完成验证，通过后自动把 Cookie 合并回客户端（不丢失已有登录态）并重试原请求；同时统一 OkHttp 与 WebView 的 User-Agent，并在「设置 → 网络设置 → 安全验证」提供手动入口。
 - **引用回复失败时显示原因**：论坛不给引用表单时（比如要求实名、没有回复权限），原版只显示「发生了一个未知的错误」，现在显示论坛给出的原话。
 
 `master` 分支与上游保持一致，不在上面开发。
@@ -89,6 +90,7 @@
 - `util/ForkUpdate.kt`（新文件）、`view/page/setting/fragment/GeneralPreferenceFragment.kt`：自用版检查更新
 - `widget/glass/`（新目录）、`res/xml/preference_fork_glass.xml`、`res/values/fork_*.xml`、`res/values-v31/fork_styles.xml`、`res/drawable-v31/fork_glass_popup.xml`：玻璃效果；挂载点 `view/activity/BaseActivity.kt`（setupToolbar）、`view/fragment/BaseRecyclerViewFragment.kt`（列表顶部内边距）、`view/internal/CoordinatorLayoutAnchorDelegateImpl.kt`（悬浮按钮）、`view/page/setting/fragment/GeneralPreferenceFragment.kt`（设置项）、`view/activity/ForumActivity.kt`（「全部」下拉框）、`view/activity/ThreadListActivity.kt`（子版块弹窗和提示）、`view/page/post/postlist/PostListPagerFragment.kt`（楼层滚动条）、`view/page/post/postlist/PostListFragment.kt` 和 `view/page/app/AppPostListFragment.kt`（隐藏快速侧边栏开关）、`data/pref/GeneralPreferences.kt`（玻璃效果下关闭快速侧边栏）、`app/proguard-rules.pro`（保留 XML 里按类名引用的 GlassPopupDrawable）
 - `app/proguard-rules.pro`：保留 okhttp3 包名
+- `widget/waf/`（新目录）、`res/layout/fork_activity_waf_verify.xml`、`res/menu/fork_menu_waf_verify.xml`、`res/values/fork_strings.xml`、`AndroidManifest.xml`、`AppModule.kt`、`AppComponent.kt`、`widget/AppActivityLifecycleCallbacks.kt`、`util/ErrorUtil.kt`、`view/fragment/BaseRecyclerViewFragment.kt`、`view/page/setting/fragment/NetworkPreferenceFragment.kt`、`res/xml/preference_network.xml`：阿里云 ESA / WAF 应用内安全验证
 - `app/build.gradle.kts`、`app/src/custom/`：自用版构建类型、版本号、签名；自用版图标（纯黑背景，修正上游前景图向右下偏 10/12 像素的问题，和图标包里官方版的样子一致）
 
 ## English

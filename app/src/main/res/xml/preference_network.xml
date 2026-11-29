@@ -35,4 +35,11 @@
         android:dialogMessage="@string/fork_fallback_forum_urls_help"
         android:summary="@string/fork_fallback_forum_urls_help"
         app:iconSpaceReserved="false" />
+
+    <!-- Fork: 手动触发阿里云 ESA / WAF 安全验证 -->
+    <Preference
+        android:key="@string/fork_waf_verify_key"
+        android:title="@string/fork_waf_verify_title"
+        android:summary="@string/fork_waf_verify_summary"
+        app:iconSpaceReserved="false" />
 </PreferenceScreen>
