@@ -174,6 +174,28 @@ class WafVerifyTest {
     }
 
     @Test
+    fun collectTargetCookieUrlsExcludesExternalDomains() {
+        val verifyUrl = "https://stage1st.com/2b/api/mobile/index.php?module=forumindex&version=1"
+        val urls = WafCookieSync.collectTargetCookieUrls(
+            verifyUrl = verifyUrl,
+            currentUrl = "https://external.example.com/account",
+            targetHost = "stage1st.com",
+            configuredBaseHost = "stage1st.com",
+        )
+        assertTrue(urls.contains("https://stage1st.com/"))
+        assertTrue(urls.contains(verifyUrl))
+        assertFalse(urls.any { it.contains("external.example.com") })
+
+        val forumUrls = WafCookieSync.collectTargetCookieUrls(
+            verifyUrl = verifyUrl,
+            currentUrl = "https://www.stage1st.com/2b/forum.php",
+            targetHost = "stage1st.com",
+            configuredBaseHost = "stage1st.com",
+        )
+        assertTrue(forumUrls.contains("https://www.stage1st.com/2b/forum.php"))
+    }
+
+    @Test
     fun singleFlightVerificationRetriesConcurrentRequests() {
         val now = AtomicLong(10_000L)
         val launchCount = AtomicInteger(0)

@@ -149,7 +149,15 @@ class WafVerifyActivity : BaseActivity() {
                 request: WebResourceRequest,
             ): Boolean {
                 val scheme = request.url.scheme?.lowercase()
-                return scheme != "http" && scheme != "https"
+                if (scheme != "http" && scheme != "https") return true
+                val host = request.url.host ?: return true
+                // 顶层页面导航仅允许停留在论坛目标域名内，阻止意外跳转到外部站点
+                if (request.isForMainFrame &&
+                    !WafChallengeDetector.isTargetHost(host, baseHostUrl.baseHttpUrl?.host)
+                ) {
+                    return true
+                }
+                return false
             }
 
             override fun onPageFinished(view: WebView, url: String) {
@@ -211,14 +219,12 @@ class WafVerifyActivity : BaseActivity() {
     }
 
     private fun collectCookieUrls(currentUrl: String): List<String> {
-        val urls = LinkedHashSet<String>()
-        urls.add("https://${Api.BASE_HOST}/")
-        urls.add("https://$targetHost/")
-        urls.add(verifyUrl)
-        if (currentUrl.startsWith("http://") || currentUrl.startsWith("https://")) {
-            urls.add(currentUrl)
-        }
-        return urls.toList()
+        return WafCookieSync.collectTargetCookieUrls(
+            verifyUrl = verifyUrl,
+            currentUrl = currentUrl,
+            targetHost = targetHost,
+            configuredBaseHost = baseHostUrl.baseHttpUrl?.host,
+        )
     }
 
     companion object {

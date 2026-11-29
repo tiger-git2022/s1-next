@@ -37,6 +37,34 @@ object WafCookieSync {
         }
     }
 
+    /** 仅收集属于论坛目标域名的 HTTP(S) URL，防止误导出外部第三方站点 Cookie */
+    fun collectTargetCookieUrls(
+        verifyUrl: String,
+        currentUrl: String?,
+        targetHost: String,
+        configuredBaseHost: String?,
+    ): List<String> {
+        val urls = LinkedHashSet<String>()
+        urls.add("https://${Api.BASE_HOST}/")
+        if (WafChallengeDetector.isTargetHost(targetHost, configuredBaseHost)) {
+            urls.add("https://$targetHost/")
+        }
+        fun addIfTarget(rawUrl: String?) {
+            if (rawUrl.isNullOrBlank()) return
+            val uri = runCatching { URI.create(rawUrl) }.getOrNull() ?: return
+            val scheme = uri.scheme?.lowercase() ?: return
+            val host = uri.host ?: return
+            if ((scheme == "http" || scheme == "https") &&
+                WafChallengeDetector.isTargetHost(host, configuredBaseHost)
+            ) {
+                urls.add(rawUrl)
+            }
+        }
+        addIfTarget(verifyUrl)
+        addIfTarget(currentUrl)
+        return urls.toList()
+    }
+
     /**
      * 将 WebView 导出的 Cookie 头合并进 OkHttp 使用的 [CookieStore]。
      * 不会调用 removeAll()，原有未变更的论坛登录 Cookie 会完整保留。
