@@ -86,6 +86,8 @@ import me.ykrank.s1next.widget.hostcheck.AppHostUrl
 import me.ykrank.s1next.widget.hostcheck.NoticeCheckTask
 import me.ykrank.s1next.widget.net.Image
 import me.ykrank.s1next.widget.saf.SAFFragment
+import me.ykrank.s1next.widget.waf.S1WafVerifier
+import me.ykrank.s1next.widget.waf.WafVerifyActivity
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 
@@ -116,6 +118,8 @@ interface AppComponent {
 
     val avatarFailUrlsCache: AvatarFailUrlsCache
     val autoSignTask: AutoSignTask
+    // Fork: 安全验证协调器
+    val wafVerifier: S1WafVerifier
 
     //region DataBase
     val appDatabaseManager: AppDatabaseManager
@@ -194,5 +198,7 @@ interface AppComponent {
     fun inject(fragment: BaseLoginFragment)
     fun inject(fragment: SAFFragment)
     fun inject(fragment: ThreadPrefetchDialogFragment)
+    // Fork: 应用内安全验证页
+    fun inject(activity: WafVerifyActivity)
 
 }

@@ -38,6 +38,10 @@ import me.ykrank.s1next.widget.net.AppDns
 import me.ykrank.s1next.widget.net.Data
 import me.ykrank.s1next.widget.net.ForegroundConnectionResetter
 import me.ykrank.s1next.widget.net.Image
+import me.ykrank.s1next.widget.waf.S1WafVerifier
+import me.ykrank.s1next.widget.waf.WafUserAgentInterceptor
+import me.ykrank.s1next.widget.waf.WafUserAgentProvider
+import me.ykrank.s1next.widget.waf.WafVerifyInterceptor
 import okhttp3.CookieJar
 import okhttp3.Dns
 import okhttp3.OkHttpClient
@@ -71,14 +75,30 @@ class AppModule {
         return ForegroundConnectionResetter()
     }
 
+    // Fork: 阿里云 ESA / WAF 安全验证所需的统一 User-Agent 与弹窗协调器
+    @Provides
+    @AppLife
+    fun provideWafUserAgentProvider(context: Context): WafUserAgentProvider {
+        return WafUserAgentProvider(context)
+    }
+
+    @Provides
+    @AppLife
+    fun provideS1WafVerifier(): S1WafVerifier {
+        return S1WafVerifier()
+    }
+
     @Data
     @Provides
     @AppLife
     fun providerDataOkHttpClientBuilder(
+        context: Context,
         cookieJar: CookieJar,
         baseHostUrl: AppHostUrl,
         dns: Dns,
         connectionResetter: ForegroundConnectionResetter,
+        wafVerifier: S1WafVerifier,
+        wafUserAgentProvider: WafUserAgentProvider,
     ): OkHttpClient.Builder {
         val builder = OkHttpClient.Builder()
         builder.dns(dns)
@@ -90,6 +110,16 @@ class AppModule {
         builder.retryOnConnectionFailure(true)
         builder.cookieJar(cookieJar)
         builder.addInterceptor(ApiVersionInterceptor())
+        // Fork: 识别阿里云 ESA / WAF 拦截页并拉起应用内验证后自动重试
+        builder.addInterceptor(
+            WafVerifyInterceptor(
+                host = baseHostUrl,
+                verifier = wafVerifier,
+                userAgentProvider = wafUserAgentProvider,
+                needVerifyMessage = context.getString(R.string.fork_waf_verify_needed),
+                verifyFailedMessage = context.getString(R.string.fork_waf_verify_failed),
+            )
+        )
         builder.addInterceptor(ForumReadRetryInterceptor(baseHostUrl, connectionResetter))
         return builder
     }
@@ -122,6 +152,7 @@ class AppModule {
         dns: Dns,
         progressManager: ProgressManager,
         connectionResetter: ForegroundConnectionResetter,
+        wafUserAgentProvider: WafUserAgentProvider,
     ): OkHttpClient.Builder {
         val builder = OkHttpClient.Builder()
         builder.dns(dns)
@@ -133,6 +164,8 @@ class AppModule {
         builder.cookieJar(cookieJar)
         builder.addNetworkInterceptor(OkHttpNoAvatarInterceptor())
         builder.addNetworkInterceptor(DownloadProgressInterceptor(progressManager))
+        // Fork: 主站附件图片与接口共用同一 User-Agent，复用安全验证 Cookie
+        builder.addInterceptor(WafUserAgentInterceptor(baseHostUrl, wafUserAgentProvider))
         builder.addInterceptor(AppMultiHostInterceptor(baseHostUrl))
         return builder
     }

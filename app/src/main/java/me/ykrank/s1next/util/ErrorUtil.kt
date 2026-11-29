@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.ykrank.s1next.R
 import me.ykrank.s1next.data.api.ApiException
+import me.ykrank.s1next.widget.waf.WafVerificationException
 import okhttp3.internal.http2.StreamResetException
 import org.jsoup.Jsoup
 import retrofit2.HttpException
@@ -49,6 +50,10 @@ object ErrorUtil : ErrorParser {
     private suspend fun parseNetError(context: Context, throwable: Throwable): String? {
         var msg: String? = null
         when (throwable) {
+            // Fork: 阿里云 ESA / WAF 安全验证未完成时直接展示中文提示，不归类为普通网络出错
+            is WafVerificationException -> {
+                msg = throwable.localizedMessage ?: context.getString(R.string.fork_waf_verify_needed)
+            }
             is ApiException -> msg = throwable.getLocalizedMessage()
             is JsonProcessingException -> {
                 msg = context.getString(R.string.message_server_data_error)
@@ -107,6 +112,7 @@ object ErrorUtil : ErrorParser {
 
     override fun ignoreError(throwable: Throwable): Boolean {
         when (throwable) {
+            is WafVerificationException -> return true
             is UnknownHostException -> return true
             is SocketException -> return true
             is SocketTimeoutException -> return true

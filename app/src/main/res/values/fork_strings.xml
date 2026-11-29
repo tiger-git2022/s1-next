@@ -34,4 +34,12 @@
     <string name="fork_update_install_help" translatable="false">通过系统安装器覆盖安装。如果系统要求授权，请开启「允许安装未知应用」后返回，再点安装。</string>
     <string name="fork_update_download_error" translatable="false">无法下载或打开更新</string>
     <string name="fork_update_download_error_help" translatable="false">可重新检查更新，或打开发布页手动下载。%1$s</string>
+    <string name="fork_waf_verify_key" translatable="false">fork_waf_verify</string>
+    <string name="fork_waf_verify_title" translatable="false">安全验证</string>
+    <string name="fork_waf_verify_summary" translatable="false">当论坛弹出阿里云 ESA / 人机验证导致页面无法加载时，可在此手动完成验证</string>
+    <string name="fork_waf_verify_hint" translatable="false">请完成人机验证，通过后将自动返回原页面</string>
+    <string name="fork_waf_verify_done" translatable="false">完成</string>
+    <string name="fork_waf_verify_passed" translatable="false">安全验证已通过</string>
+    <string name="fork_waf_verify_needed" translatable="false">论坛需要安全验证，请重试</string>
+    <string name="fork_waf_verify_failed" translatable="false">安全验证尚未生效，请重试</string>
 </resources>

@@ -232,6 +232,13 @@
             android:colorMode="wideColorGamut"
             android:windowSoftInputMode="adjustPan" />
 
+        <!-- Fork: 应用内安全验证页 -->
+        <activity
+            android:name=".widget.waf.WafVerifyActivity"
+            android:colorMode="wideColorGamut"
+            android:label="@string/fork_waf_verify_title"
+            android:windowSoftInputMode="adjustResize" />
+
         <activity
             android:name=".view.activity.RateDetailsListActivity"
             android:colorMode="wideColorGamut"

@@ -18,6 +18,8 @@ import me.ykrank.s1next.R
 import me.ykrank.s1next.data.api.Api
 import me.ykrank.s1next.data.pref.NetworkPreferencesManager
 import me.ykrank.s1next.widget.hostcheck.AppHostUrl
+import me.ykrank.s1next.widget.waf.S1WafVerifier
+import me.ykrank.s1next.widget.waf.WafChallengeDetector
 import javax.inject.Inject
 
 class NetworkPreferenceFragment : BasePreferenceFragment() {
@@ -27,6 +29,10 @@ class NetworkPreferenceFragment : BasePreferenceFragment() {
 
     @Inject
     lateinit var baseHostUrl: AppHostUrl
+
+    // Fork: 手动安全验证入口
+    @Inject
+    lateinit var wafVerifier: S1WafVerifier
 
     override fun onCreatePreferences(bundle: Bundle?, s: String?) {
         appComponent.inject(this)
@@ -41,6 +47,12 @@ class NetworkPreferenceFragment : BasePreferenceFragment() {
                 if (!valid) Toast.makeText(context, R.string.fork_fallback_forum_urls_invalid, Toast.LENGTH_LONG).show()
                 valid
             }
+        }
+        // Fork: 允许用户从网络设置手动打开安全验证页
+        findPreference<Preference>(getString(R.string.fork_waf_verify_key))?.setOnPreferenceClickListener {
+            val baseUrl = baseHostUrl.baseHttpUrl?.toString() ?: Api.BASE_URL
+            wafVerifier.openManualVerification(requireContext(), WafChallengeDetector.buildVerifyUrl(baseUrl))
+            true
         }
     }
 
