@@ -28,9 +28,12 @@ import java.net.URL
 
 /** Fork: Check the self-use release and download its APK through Android's DownloadManager. */
 object ForkUpdate {
+    private const val PROXY_ORIGIN = "https://gh.19890704.xyz"
     private const val RELEASE_ROOT = "https://github.com/tiger-git2022/s1-next/releases/"
+    private const val PROXY_RELEASE_ROOT = "$PROXY_ORIGIN/github/tiger-git2022/s1-next/releases/"
     private const val RELEASES_URL = RELEASE_ROOT + "latest"
     private const val UPDATE_JSON_URL = "$RELEASES_URL/download/update.json"
+    private const val PROXY_UPDATE_JSON_URL = "${PROXY_RELEASE_ROOT}latest/download/update.json"
     private const val APK_MIME = "application/vnd.android.package-archive"
     private const val PREFS = "fork_update"
     private const val DOWNLOAD_ID = "download_id"
@@ -211,8 +214,12 @@ object ForkUpdate {
             .show()
     }
 
-    private fun fetch(): Release {
-        val conn = URL(UPDATE_JSON_URL).openConnection() as HttpURLConnection
+    private fun fetch(): Release =
+        runCatching { fetchFrom(PROXY_UPDATE_JSON_URL, useProxy = true) }
+            .getOrElse { fetchFrom(UPDATE_JSON_URL, useProxy = false) }
+
+    private fun fetchFrom(url: String, useProxy: Boolean): Release {
+        val conn = URL(url).openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 15000
             conn.readTimeout = 15000
@@ -221,9 +228,17 @@ object ForkUpdate {
             if (code != HttpURLConnection.HTTP_OK) throw IOException("HTTP $code")
             val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
             val assets = json.optJSONArray("assets")
-            val apk = (0 until (assets?.length() ?: 0)).asSequence()
+            val rawApk = (0 until (assets?.length() ?: 0)).asSequence()
                 .mapNotNull { assets?.optJSONObject(it)?.optString("browser_download_url") }
-                .firstOrNull { it.startsWith(RELEASE_ROOT + "download/") && it.endsWith(".apk") }
+                .firstOrNull {
+                    (it.startsWith(RELEASE_ROOT + "download/") || it.startsWith(PROXY_RELEASE_ROOT + "download/")) &&
+                        it.endsWith(".apk")
+                }
+            val apk = if (useProxy && rawApk != null && rawApk.startsWith("https://github.com/")) {
+                "$PROXY_ORIGIN/github/${rawApk.removePrefix("https://github.com/")}"
+            } else {
+                rawApk
+            }
             return Release(json.optString("tag_name"), json.optString("body").trim(), json.getLong("version_code"), apk)
         } finally {
             conn.disconnect()
