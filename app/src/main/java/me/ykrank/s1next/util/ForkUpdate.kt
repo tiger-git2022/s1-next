@@ -1,11 +1,9 @@
 package me.ykrank.s1next.util
 
-import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.Settings
 import android.text.format.Formatter
 import android.widget.LinearLayout
@@ -13,36 +11,94 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.ykrank.s1next.BuildConfig
 import me.ykrank.s1next.R
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-/** Fork: Check the self-use release and download its APK through Android's DownloadManager. */
+/** Fork: Check the self-use release and download its APK in-app with slow-proxy fallback. */
 object ForkUpdate {
     private const val PROXY_ORIGIN = "https://gh.19890704.xyz"
+    private const val PROXY_GITHUB_PREFIX = "$PROXY_ORIGIN/github/"
     private const val RELEASE_ROOT = "https://github.com/tiger-git2022/s1-next/releases/"
-    private const val PROXY_RELEASE_ROOT = "$PROXY_ORIGIN/github/tiger-git2022/s1-next/releases/"
+    private const val PROXY_RELEASE_ROOT = "${PROXY_GITHUB_PREFIX}tiger-git2022/s1-next/releases/"
     private const val RELEASES_URL = RELEASE_ROOT + "latest"
     private const val UPDATE_JSON_URL = "$RELEASES_URL/download/update.json"
     private const val PROXY_UPDATE_JSON_URL = "${PROXY_RELEASE_ROOT}latest/download/update.json"
     private const val APK_MIME = "application/vnd.android.package-archive"
     private const val PREFS = "fork_update"
-    private const val DOWNLOAD_ID = "download_id"
     private const val VERSION_CODE = "version_code"
+    private const val APK_NAME = "apk_name"
+
+    private const val PROXY_MIN_SPEED_BYTES_PER_SEC = 200L * 1024
+    private const val PROXY_SLOW_WARMUP_SECONDS = 8
+    private const val SPEED_WINDOW_SECONDS = 5
+    private const val DIRECT_PROBE_TIMEOUT_SECONDS = 10L
+
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val normalClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+    }
+    private val directProbeClient by lazy {
+        normalClient.newBuilder()
+            .connectTimeout(DIRECT_PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(DIRECT_PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private sealed interface DownloadState {
+        data object Idle : DownloadState
+        data class Running(val versionCode: Long, val bytes: Long, val total: Long) : DownloadState
+        data class Completed(val versionCode: Long, val apk: File) : DownloadState
+        data class Failed(val versionCode: Long, val message: String) : DownloadState
+    }
+
+    private val downloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
+    private var downloadJob: Job? = null
 
     val enabled: Boolean get() = BuildConfig.BUILD_TYPE == "custom"
 
     private data class Release(val tag: String, val notes: String, val versionCode: Long, val apkUrl: String?)
-    private data class Download(val status: Int, val bytes: Long, val total: Long, val reason: Int)
+
+    internal fun toDirectGithubUrl(url: String): String? =
+        if (url.startsWith(PROXY_GITHUB_PREFIX)) {
+            "https://github.com/" + url.removePrefix(PROXY_GITHUB_PREFIX)
+        } else {
+            null
+        }
+
+    internal fun shouldAbortSlowProxy(seconds: Int, speedBytesPerSec: Long): Boolean =
+        seconds >= PROXY_SLOW_WARMUP_SECONDS && speedBytesPerSec < PROXY_MIN_SPEED_BYTES_PER_SEC
+
+    private class ProxySlowException(speed: Long) : IOException("Proxy download too slow ($speed B/s)")
 
     fun currentVersionName(context: Context): String =
         context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
@@ -54,18 +110,19 @@ object ForkUpdate {
     }
 
     suspend fun check(activity: FragmentActivity) {
-        val manager = activity.getSystemService(DownloadManager::class.java)
-        val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val savedId = prefs.getLong(DOWNLOAD_ID, -1)
-        if (manager != null && savedId >= 0) {
-            if (prefs.getLong(VERSION_CODE, 0) > currentVersionCode(activity)) {
-                val saved = withContext(Dispatchers.IO) { downloadStatus(manager, savedId) }
-                if (saved != null && saved.status != DownloadManager.STATUS_FAILED) {
-                    observeDownload(activity, manager, savedId)
-                    return
-                }
+        val currentCode = currentVersionCode(activity)
+        val activeState = downloadState.value
+        if (activeState is DownloadState.Running && activeState.versionCode > currentCode) {
+            observeDownload(activity)
+            return
+        }
+        val readyApk = findDownloadedApk(activity, currentCode)
+        if (readyApk != null) {
+            val uri = apkUri(activity, readyApk)
+            if (uri != null) {
+                showInstall(activity, uri)
+                return
             }
-            discardDownload(activity, manager, savedId)
         }
         Toast.makeText(activity, R.string.fork_update_checking, Toast.LENGTH_SHORT).show()
         val release = withContext(Dispatchers.IO) { runCatching { fetch() } }.getOrElse {
@@ -77,38 +134,209 @@ object ForkUpdate {
                 .show()
             return
         }
-        if (release.versionCode <= currentVersionCode(activity)) {
+        if (release.versionCode <= currentCode) {
             Toast.makeText(activity, activity.getString(R.string.fork_update_latest, "v" + currentVersionName(activity)),
                 Toast.LENGTH_SHORT).show()
             return
         }
-        val canDownload = manager != null && release.apkUrl != null
+        val canDownload = release.apkUrl != null
         AlertDialog.Builder(activity)
             .setTitle(activity.getString(R.string.fork_update_found, release.tag, "v" + currentVersionName(activity)))
             .setMessage(release.notes.ifBlank { activity.getString(R.string.fork_update_no_notes) })
             .setPositiveButton(if (canDownload) R.string.fork_update_download else R.string.fork_update_open_releases) { _, _ ->
-                if (manager != null && release.apkUrl != null) {
-                    val existingId = prefs.getLong(DOWNLOAD_ID, -1)
-                    val id = if (existingId >= 0) existingId else try {
-                        manager.enqueue(DownloadManager.Request(Uri.parse(release.apkUrl))
-                            .setTitle(activity.getString(R.string.fork_update_downloading))
-                            .setMimeType(APK_MIME)
-                            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
-                            .setDestinationInExternalFilesDir(activity, Environment.DIRECTORY_DOWNLOADS,
-                                "s1next-${release.versionCode}-${System.currentTimeMillis()}.apk"))
-                            .also { prefs.edit().putLong(DOWNLOAD_ID, it).putLong(VERSION_CODE, release.versionCode).apply() }
-                    } catch (e: RuntimeException) {
-                        showDownloadError(activity, e.localizedMessage.orEmpty())
-                        return@setPositiveButton
-                    }
-                    activity.lifecycleScope.launch { observeDownload(activity, manager, id) }
-                } else openReleasePage(activity)
+                val url = release.apkUrl
+                if (url != null) {
+                    startDownload(activity.applicationContext, release.versionCode, url)
+                    activity.lifecycleScope.launch { observeDownload(activity) }
+                } else {
+                    openReleasePage(activity)
+                }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private suspend fun observeDownload(activity: FragmentActivity, manager: DownloadManager, id: Long) {
+    private fun startDownload(appContext: Context, versionCode: Long, apkUrl: String) {
+        if (downloadJob?.isActive == true) return
+        val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
+        val fileName = "s1next-$versionCode.apk"
+        val target = File(dir, fileName)
+        if (target.isFile && target.length() > 0) {
+            saveDownloadedMeta(appContext, versionCode, fileName)
+            downloadState.value = DownloadState.Completed(versionCode, target)
+            return
+        }
+        dir.listFiles()?.forEach { it.delete() }
+        val partial = File(dir, "$fileName.part")
+        downloadState.value = DownloadState.Running(versionCode, 0L, -1L)
+
+        downloadJob = downloadScope.launch {
+            try {
+                downloadApkToFile(apkUrl, partial, versionCode)
+                ensureActive()
+                if (!partial.renameTo(target)) throw IOException("无法保存安装包")
+                saveDownloadedMeta(appContext, versionCode, fileName)
+                downloadState.value = DownloadState.Completed(versionCode, target)
+            } catch (e: CancellationException) {
+                partial.delete()
+                downloadState.value = DownloadState.Idle
+                throw e
+            } catch (e: Exception) {
+                partial.delete()
+                downloadState.value = DownloadState.Failed(versionCode, e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    private suspend fun downloadApkToFile(apkUrl: String, partial: File, versionCode: Long) {
+        val directUrl = toDirectGithubUrl(apkUrl)
+        if (directUrl == null) {
+            downloadFrom(apkUrl, partial, versionCode, abortIfSlowProxy = false, directProbe = false)
+            return
+        }
+        try {
+            downloadFrom(apkUrl, partial, versionCode, abortIfSlowProxy = true, directProbe = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: ProxySlowException) {
+            // Keep already-downloaded bytes and resume from GitHub directly; if GitHub is unreachable (no VPN),
+            // return to the proxy without the slow-proxy speed floor so the download still finishes.
+            try {
+                downloadFrom(directUrl, partial, versionCode, abortIfSlowProxy = false, directProbe = true)
+            } catch (directError: CancellationException) {
+                throw directError
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                downloadFrom(apkUrl, partial, versionCode, abortIfSlowProxy = false, directProbe = false)
+            }
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            partial.delete()
+            downloadState.value = DownloadState.Running(versionCode, 0L, -1L)
+            downloadFrom(directUrl, partial, versionCode, abortIfSlowProxy = false, directProbe = false)
+        }
+    }
+
+    private suspend fun downloadFrom(
+        url: String,
+        partial: File,
+        versionCode: Long,
+        abortIfSlowProxy: Boolean,
+        directProbe: Boolean,
+    ) {
+        var retriedAfterRangeError = false
+        while (true) {
+            val saved = if (partial.isFile) partial.length() else 0L
+            val retryFromStart = downloadOnce(
+                url = url,
+                partial = partial,
+                saved = saved,
+                versionCode = versionCode,
+                abortIfSlowProxy = abortIfSlowProxy,
+                directProbe = directProbe,
+            )
+            if (!retryFromStart) return
+            if (retriedAfterRangeError) throw IOException("HTTP 416")
+            retriedAfterRangeError = true
+            partial.delete()
+            downloadState.value = DownloadState.Running(versionCode, 0L, -1L)
+        }
+    }
+
+    private suspend fun downloadOnce(
+        url: String,
+        partial: File,
+        saved: Long,
+        versionCode: Long,
+        abortIfSlowProxy: Boolean,
+        directProbe: Boolean,
+    ): Boolean = coroutineScope {
+        val client = if (directProbe) directProbeClient else normalClient
+        val request = Request.Builder()
+            .url(url)
+            .apply {
+                if (saved > 0) header("Range", "bytes=$saved-")
+            }
+            .build()
+        val call = client.newCall(request)
+        val bytesThisAttempt = AtomicLong(0L)
+        val abortedForSlowProxy = AtomicBoolean(false)
+        val slowAbortSpeed = AtomicLong(0L)
+        val cancelHandle = coroutineContext.job.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        val slowWatchdog = if (abortIfSlowProxy) {
+            launch {
+                val samples = ArrayDeque<Long>()
+                var seconds = 0
+                while (true) {
+                    delay(1_000L)
+                    seconds++
+                    samples.addLast(bytesThisAttempt.get())
+                    if (samples.size > SPEED_WINDOW_SECONDS + 1) samples.removeFirst()
+                    if (samples.size <= SPEED_WINDOW_SECONDS) continue
+                    val speed = (samples.last() - samples.first()) / SPEED_WINDOW_SECONDS
+                    if (shouldAbortSlowProxy(seconds, speed)) {
+                        slowAbortSpeed.set(speed)
+                        abortedForSlowProxy.set(true)
+                        call.cancel()
+                        break
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        try {
+            call.execute().use { response ->
+                if (response.code == 416 && saved > 0) return@coroutineScope true
+                val append = saved > 0 && response.code == 206
+                if (response.code != 200 && !append) throw IOException("HTTP ${response.code}")
+                val startOffset = if (append) saved else 0L
+                val body = response.body
+                val contentLength = body.contentLength()
+                val totalLength = if (contentLength > 0) startOffset + contentLength else -1L
+                var lastReportMs = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(partial, append).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            ensureActive()
+                            if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            val received = bytesThisAttempt.addAndGet(read.toLong())
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 200L || (contentLength > 0 && received == contentLength)) {
+                                lastReportMs = now
+                                downloadState.value = DownloadState.Running(
+                                    versionCode = versionCode,
+                                    bytes = startOffset + received,
+                                    total = totalLength,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (contentLength > 0 && bytesThisAttempt.get() != contentLength) {
+                    if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+                    throw IOException("Incomplete download (${bytesThisAttempt.get()} / $contentLength)")
+                }
+            }
+            false
+        } catch (e: IOException) {
+            ensureActive()
+            if (abortedForSlowProxy.get()) throw ProxySlowException(slowAbortSpeed.get())
+            throw e
+        } finally {
+            slowWatchdog?.cancel()
+            cancelHandle.dispose()
+        }
+    }
+
+    private suspend fun observeDownload(activity: FragmentActivity) {
         val padding = (24 * activity.resources.displayMetrics.density).toInt()
         val progress = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -125,61 +353,76 @@ object ForkUpdate {
             .setTitle(R.string.fork_update_downloading)
             .setView(panel)
             .setNegativeButton(R.string.fork_update_background, null)
-            .setNeutralButton(R.string.fork_update_cancel_download) { _, _ -> discardDownload(activity, manager, id) }
+            .setNeutralButton(R.string.fork_update_cancel_download) { _, _ -> cancelDownload(activity) }
             .show()
         try {
             while (dialog.isShowing) {
-                val data = withContext(Dispatchers.IO) { downloadStatus(manager, id) }
-                if (!dialog.isShowing) return
-                when (data?.status) {
-                    DownloadManager.STATUS_SUCCESSFUL -> {
+                when (val state = downloadState.value) {
+                    is DownloadState.Completed -> {
                         dialog.dismiss()
-                        val uri = manager.getUriForDownloadedFile(id)
+                        val uri = apkUri(activity, state.apk)
                         if (uri != null) showInstall(activity, uri) else showDownloadError(activity, "")
                         return
                     }
-                    null, DownloadManager.STATUS_FAILED -> {
+                    is DownloadState.Failed -> {
                         dialog.dismiss()
-                        discardDownload(activity, manager, id)
-                        showDownloadError(activity, data?.reason?.toString().orEmpty())
+                        downloadState.value = DownloadState.Idle
+                        showDownloadError(activity, state.message)
                         return
                     }
-                    else -> {
-                        val bytes = Formatter.formatShortFileSize(activity, data.bytes.coerceAtLeast(0))
-                        val percent = if (data.total > 0) (100.0 * data.bytes / data.total).toInt().coerceIn(0, 100) else null
+                    is DownloadState.Idle -> {
+                        dialog.dismiss()
+                        return
+                    }
+                    is DownloadState.Running -> {
+                        val bytes = Formatter.formatShortFileSize(activity, state.bytes.coerceAtLeast(0))
+                        val percent = if (state.total > 0) (100.0 * state.bytes / state.total).toInt().coerceIn(0, 100) else null
                         progress.isIndeterminate = percent == null
                         if (percent != null) progress.progress = percent
                         status.text = when {
-                            data.status == DownloadManager.STATUS_PAUSED -> activity.getString(R.string.fork_update_download_paused, bytes)
                             percent == null -> bytes
                             else -> activity.getString(R.string.fork_update_progress, percent, bytes,
-                                Formatter.formatShortFileSize(activity, data.total))
+                                Formatter.formatShortFileSize(activity, state.total))
                         }
                     }
                 }
-                delay(400)
+                delay(250)
             }
         } finally {
-            dialog.dismiss()
+            if (dialog.isShowing) dialog.dismiss()
         }
     }
 
-    private fun downloadStatus(manager: DownloadManager, id: Long): Download? =
-        manager.query(DownloadManager.Query().setFilterById(id))?.use { row ->
-            if (!row.moveToFirst()) return@use null
-            Download(
-                row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
-                row.getLong(row.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
-                row.getLong(row.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)),
-                row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)),
-            )
-        }
+    private fun cancelDownload(context: Context) {
+        downloadJob?.cancel()
+        downloadJob = null
+        downloadState.value = DownloadState.Idle
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        File(context.cacheDir, "updates").listFiles()?.forEach { it.delete() }
+    }
 
-    private fun discardDownload(context: Context, manager: DownloadManager, id: Long) {
+    private fun saveDownloadedMeta(context: Context, versionCode: Long, fileName: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(VERSION_CODE, versionCode)
+            .putString(APK_NAME, fileName)
+            .apply()
+    }
+
+    private fun findDownloadedApk(context: Context, currentCode: Long): File? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (prefs.getLong(DOWNLOAD_ID, -1) == id) prefs.edit().clear().apply()
-        runCatching { manager.remove(id) }
+        val savedCode = prefs.getLong(VERSION_CODE, 0L)
+        val savedName = prefs.getString(APK_NAME, null)
+        if (savedCode > currentCode && !savedName.isNullOrEmpty()) {
+            val file = File(File(context.cacheDir, "updates"), savedName)
+            if (file.isFile && file.length() > 0) return file
+        }
+        return null
     }
+
+    private fun apkUri(context: Context, apk: File): Uri? =
+        runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.forkupdate.fileprovider", apk)
+        }.getOrNull()
 
     private fun showInstall(activity: FragmentActivity, uri: Uri) {
         val dialog = AlertDialog.Builder(activity)
