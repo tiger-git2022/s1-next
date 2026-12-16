@@ -323,4 +323,178 @@ class WafVerifyTest {
         }
         fail("Expected WafVerificationException")
     }
+
+    @Test
+    fun sanitizesAndroidWebViewTokensFromUserAgent() {
+        val raw = "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.004; wv) " +
+            "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.122 Mobile Safari/537.36"
+        val cleaned = WafUserAgentProvider.sanitizeWebViewUserAgent(raw)
+        assertFalse(cleaned.contains("; wv"))
+        assertFalse(cleaned.contains("Version/4.0"))
+        assertTrue(cleaned.contains("Chrome/126.0.6478.122"))
+        assertEquals(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/UQ1A.240205.004) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6478.122 Mobile Safari/537.36",
+            cleaned,
+        )
+    }
+
+    @Test
+    fun skipsWafEphemeralCookiesWhenSyncingToWebViewAndPreservesDomain() {
+        assertTrue(WafCookieSync.isWafEphemeralCookie("acw_tc"))
+        assertTrue(WafCookieSync.isWafEphemeralCookie("acw_sc__v2"))
+        assertTrue(WafCookieSync.isWafEphemeralCookie("cdn_sec_tc"))
+        assertTrue(WafCookieSync.isWafEphemeralCookie("tfstk"))
+        assertTrue(WafCookieSync.isWafEphemeralCookie("esa_token"))
+        assertFalse(WafCookieSync.isWafEphemeralCookie("B7Y9_2f85_auth"))
+        assertFalse(WafCookieSync.isWafEphemeralCookie("B7Y9_2f85_saltkey"))
+
+        val domainCookie = HttpCookie("B7Y9_2f85_auth", "abc").apply {
+            domain = ".stage1st.com"
+            path = "/"
+        }
+        assertEquals(
+            "B7Y9_2f85_auth=abc; Domain=.stage1st.com; Path=/",
+            WafCookieSync.buildWebViewCookieLine(domainCookie, "stage1st.com"),
+        )
+        val hostOnlyCookie = HttpCookie("B7Y9_2f85_saltkey", "xyz").apply {
+            domain = "stage1st.com"
+            path = "/2b/"
+        }
+        assertEquals(
+            "B7Y9_2f85_saltkey=xyz; Path=/2b/",
+            WafCookieSync.buildWebViewCookieLine(hostOnlyCookie, "stage1st.com"),
+        )
+    }
+
+    @Test
+    fun prepareForumRequestAddsBrowserHeadersAndStripsSilentMarker() {
+        val apiReq = Request.Builder()
+            .url("https://stage1st.com/2b/api/mobile/index.php?module=forumindex&version=1")
+            .header(WafVerifyInterceptor.HEADER_SILENT_WAF, "1")
+            .build()
+        val preparedApi = WafVerifyInterceptor.prepareForumRequest(apiReq, "CleanMobileUA")
+        assertEquals(null, preparedApi.header(WafVerifyInterceptor.HEADER_SILENT_WAF))
+        assertEquals("CleanMobileUA", preparedApi.header("User-Agent"))
+        assertTrue(preparedApi.header("Accept")!!.contains("application/json"))
+        assertTrue(preparedApi.header("Accept-Language")!!.contains("zh-CN"))
+        assertEquals("https://stage1st.com/2b/", preparedApi.header("Referer"))
+
+        val htmlReq = Request.Builder()
+            .url("https://stage1st.com/2b/home.php?mod=space&uid=1")
+            .header("Referer", "https://stage1st.com/2b/custom")
+            .build()
+        val preparedHtml = WafVerifyInterceptor.prepareForumRequest(htmlReq, "CleanMobileUA")
+        assertTrue(preparedHtml.header("Accept")!!.contains("text/html"))
+        assertEquals("https://stage1st.com/2b/custom", preparedHtml.header("Referer"))
+        assertEquals("no", preparedHtml.url.queryParameter("mobile"))
+    }
+
+    @Test
+    fun ignoresNormalDiscuz200HtmlMentioningEsaKeywords() {
+        val discuzThreadHtml = buildResponse(
+            url = "https://stage1st.com/2b/home.php?mod=space&do=thread",
+            code = 200,
+            contentType = "text/html; charset=utf-8",
+            body = """
+                <html><head><script>var discuz_uid = '12345'; var SITEURL = 'https://stage1st.com/2b/';</script></head>
+                <body><div id="toptb">帖子标题：阿里云ESA 频繁触发 acw_sc__v2 验证怎么办</div></body></html>
+            """.trimIndent(),
+        )
+        assertFalse(WafChallengeDetector.isWafChallenge(discuzThreadHtml))
+
+        val plain200TextOnly = buildResponse(
+            url = "https://stage1st.com/2b/search.php",
+            code = 200,
+            contentType = "text/html; charset=utf-8",
+            body = "<html><body>讨论阿里云ESA和人机验证</body></html>",
+        )
+        assertFalse(WafChallengeDetector.isWafChallenge(plain200TextOnly))
+
+        // 无 X-Tengine-Error 头但带强验证脚本标识的 200 验证页仍应被准确识别
+        val esa200WithoutHeader = buildResponse(
+            code = 200,
+            contentType = "text/html; charset=utf-8",
+            body = "<html><script>initAliyunCaptcha({SceneId:'abc'});</script></html>",
+        )
+        assertTrue(WafChallengeDetector.isWafChallenge(esa200WithoutHeader))
+    }
+
+    @Test
+    fun silentRequestDoesNotOpenVerifyUiAndStripsInternalHeader() {
+        val launchCount = AtomicInteger(0)
+        var capturedSilentHeader: String? = "NOT_CALLED"
+        val verifier = S1WafVerifier(
+            clock = { 1_000L },
+            uiLauncher = { _, _ -> launchCount.incrementAndGet() },
+        )
+        val fakeUa = object : WafUserAgentProvider(null) {
+            override fun getUserAgent(): String = "CleanMobileUA"
+        }
+        val client = OkHttpClient.Builder()
+            .addInterceptor(
+                WafVerifyInterceptor(
+                    isTargetHostFn = { true },
+                    verifyUrlBuilder = { "https://stage1st.com/2b/api/mobile/index.php?module=forumindex&version=1" },
+                    verifier = verifier,
+                    userAgentProvider = fakeUa,
+                )
+            )
+            .addInterceptor { chain ->
+                capturedSilentHeader = chain.request().header(WafVerifyInterceptor.HEADER_SILENT_WAF)
+                buildResponse(
+                    url = chain.request().url.toString(),
+                    code = 503,
+                    headers = mapOf("X-Tengine-Error" to "denied by http_security_level"),
+                    body = "<html><script>initAliyunCaptcha()</script>阿里云ESA</html>",
+                )
+            }
+            .build()
+
+        try {
+            client.newCall(
+                Request.Builder()
+                    .url("https://stage1st.com/2b/api/mobile/index.php?module=mypm&version=1")
+                    .header(WafVerifyInterceptor.HEADER_SILENT_WAF, "1")
+                    .build()
+            ).execute()
+            fail("Expected WafVerificationException")
+        } catch (_: WafVerificationException) {
+            // expected
+        }
+        assertEquals(0, launchCount.get())
+        assertEquals(null, capturedSilentHeader)
+    }
+
+    @Test
+    fun forumReadRetryInterceptorPasses503WafChallengeImmediatelyWithoutRetrying() {
+        val upstreamCalls = AtomicInteger(0)
+        val retryInterceptor = me.ykrank.s1next.widget.hostcheck.ForumReadRetryInterceptor(
+            baseHttpUrlProvider = { "https://stage1st.com/2b/".toHttpUrl() },
+            fallbackForumUrlsProvider = { emptyList() },
+            clock = { 10_000L },
+        )
+        val client = OkHttpClient.Builder()
+            .addInterceptor(retryInterceptor)
+            .addInterceptor { chain ->
+                upstreamCalls.incrementAndGet()
+                buildResponse(
+                    url = chain.request().url.toString(),
+                    code = 503,
+                    headers = mapOf("X-Tengine-Error" to "denied by http_security_level"),
+                    body = "<html><script>initAliyunCaptcha()</script>阿里云ESA</html>",
+                )
+            }
+            .build()
+
+        client.newCall(
+            Request.Builder()
+                .url("https://stage1st.com/2b/api/mobile/index.php?module=forumdisplay&fid=75&version=4")
+                .build()
+        ).execute().use { response ->
+            assertEquals(503, response.code)
+            assertTrue(WafChallengeDetector.isWafChallenge(response))
+        }
+        assertEquals("503 WAF 验证页不应被 ForumReadRetryInterceptor 连撞多次", 1, upstreamCalls.get())
+    }
 }

@@ -127,7 +127,58 @@ object WafCookieSync {
         return syncedCount
     }
 
-    /** 将 OkHttp 中已有的站点 Cookie 预写入 WebView，避免验证时丢失论坛登录态 */
+    /**
+     * Fork：阿里云 ESA / Cloudflare 等边缘安全临时凭证 Cookie。
+     * 这些 Cookie 仅在验证通过后从 WebView 同步到 OkHttp；反向同步（OkHttp -> WebView）时跳过，
+     * 避免把已被拦截失效的旧 WAF Cookie 写回 WebView 污染新一轮验证会话。
+     */
+    private val wafEphemeralExactNames = setOf(
+        "acw_tc",
+        "acw_sc__v2",
+        "acw_sc__v3",
+        "cdn_sec_tc",
+        "ssxmod_itna",
+        "ssxmod_itna2",
+        "tfstk",
+        "cf_clearance",
+        "__cf_bm",
+    )
+
+    private val wafEphemeralPrefixes = listOf(
+        "acw_sc__",
+        "esa_",
+        "aliyun_waf_",
+        "waf_",
+    )
+
+    fun isWafEphemeralCookie(name: String): Boolean {
+        val lower = name.trim().lowercase()
+        if (lower.isEmpty()) return false
+        if (lower in wafEphemeralExactNames) return true
+        return wafEphemeralPrefixes.any { lower.startsWith(it) }
+    }
+
+    internal fun buildWebViewCookieLine(cookie: HttpCookie, urlHost: String?): String {
+        val path = cookie.path?.takeIf { it.isNotEmpty() } ?: "/"
+        val domain = cookie.domain?.trim()?.takeIf { it.isNotEmpty() }
+        val includeDomain = domain != null &&
+            urlHost != null &&
+            HttpCookie.domainMatches(domain, urlHost) &&
+            domain.startsWith(".")
+        return buildString {
+            append(cookie.name)
+            append('=')
+            append(cookie.value)
+            if (includeDomain) {
+                append("; Domain=")
+                append(domain)
+            }
+            append("; Path=")
+            append(path)
+        }
+    }
+
+    /** 将 OkHttp 中已有的站点登录 Cookie 预写入 WebView，跳过已失效的旧 WAF 临时 Cookie */
     fun syncStoreToWebView(cookieStore: CookieStore, targetUrls: List<String>) {
         val webCookieManager = runCatching { WebKitCookieManager.getInstance() }.getOrNull() ?: return
         webCookieManager.setAcceptCookie(true)
@@ -136,8 +187,8 @@ object WafCookieSync {
             val cookies = cookieStore.get(uri)
             for (cookie in cookies) {
                 if (cookie.hasExpired()) continue
-                val path = cookie.path?.takeIf { it.isNotEmpty() } ?: "/"
-                val cookieLine = "${cookie.name}=${cookie.value}; Path=$path"
+                if (isWafEphemeralCookie(cookie.name)) continue
+                val cookieLine = buildWebViewCookieLine(cookie, uri.host)
                 webCookieManager.setCookie(url, cookieLine)
             }
         }

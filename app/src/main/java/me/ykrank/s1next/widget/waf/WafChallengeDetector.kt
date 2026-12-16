@@ -15,18 +15,33 @@ object WafChallengeDetector {
 
     private val challengeStatusCodes = setOf(403, 405, 503, 521)
 
-    private val challengeMarkers = listOf(
+    /** 强特征：明确属于人机验证/JS 挑战页面的脚本或组件标识 */
+    private val strongChallengeMarkers = listOf(
         "initAliyunCaptcha",
         "AliyunCaptcha.js",
         "CF_APP_WAF",
         "waf_nc_h5",
+        "acw_sc__v2",
+        "cf-turnstile",
+        "challenge-platform",
+    )
+
+    /** 弱特征：可能出现在普通讨论帖正文里的文案，仅在非正常论坛页面或伴随拦截状态/响应头时生效 */
+    private val textChallengeMarkers = listOf(
         "阿里云ESA",
         "Alibaba Cloud ESA",
         "请完成以下操作，验证您是真人",
         "Please complete the operation to verify that you are a real person",
-        "acw_sc__v2",
-        "cf-turnstile",
-        "challenge-platform",
+    )
+
+    /** 正常 Discuz 桌面/移动版 HTML 页面的结构标识，用于排除 HTTP 200 普通网页的误判 */
+    private val normalDiscuzHtmlMarkers = listOf(
+        "discuz_uid",
+        "var SITEURL",
+        "name=\"formhash\"",
+        "id=\"toptb\"",
+        "Powered by <strong><a href=\"https://www.discuz.net",
+        "Powered by <strong><a href=\"http://www.discuz.net",
     )
 
     private val staticFileExtensions = setOf(
@@ -94,7 +109,14 @@ object WafChallengeDetector {
         if (isValidForumApiJson(bodyPreview)) {
             return false
         }
-        if (isChallengeBody(bodyPreview)) {
+        // HTTP 200 且无拦截响应头时，若属于正常 Discuz 页面结构，避免帖子内容提及“阿里云ESA”等词导致误判
+        if (response.code == 200 && !suspiciousHeader && isNormalDiscuzHtml(bodyPreview)) {
+            return false
+        }
+        if (hasStrongChallengeMarker(bodyPreview)) {
+            return true
+        }
+        if ((suspiciousHeader || suspiciousStatus) && hasTextChallengeMarker(bodyPreview)) {
             return true
         }
         if (suspiciousHeader && isHtml &&
@@ -108,7 +130,22 @@ object WafChallengeDetector {
 
     fun isChallengeBody(body: String): Boolean {
         if (body.isBlank()) return false
-        return challengeMarkers.any { marker -> body.contains(marker, ignoreCase = true) }
+        return hasStrongChallengeMarker(body) || hasTextChallengeMarker(body)
+    }
+
+    fun hasStrongChallengeMarker(body: String): Boolean {
+        if (body.isBlank()) return false
+        return strongChallengeMarkers.any { marker -> body.contains(marker, ignoreCase = true) }
+    }
+
+    fun hasTextChallengeMarker(body: String): Boolean {
+        if (body.isBlank()) return false
+        return textChallengeMarkers.any { marker -> body.contains(marker, ignoreCase = true) }
+    }
+
+    fun isNormalDiscuzHtml(body: String): Boolean {
+        if (body.isBlank()) return false
+        return normalDiscuzHtmlMarkers.any { marker -> body.contains(marker, ignoreCase = true) }
     }
 
     fun isValidForumApiJson(text: String): Boolean {

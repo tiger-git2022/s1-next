@@ -21,7 +21,10 @@ class AutoSignTask(val s1Service: S1Service, val user: User) {
         if (SystemClock.elapsedRealtime() - lastCheck < Check_Interval) {
             return
         }
-        autoSign().compose(RxJavaUtil.iOSingleTransformer())
+        // Fork: 静默签到检查不主动弹 WAF 验证页，手动点击签到按钮仍走 autoSign()
+        s1Service.autoSignSilent(user.authenticityToken)
+                .map { AutoSignResult.fromHtml(it) }
+                .compose(RxJavaUtil.iOSingleTransformer())
                 .doOnSuccess { lastCheck = SystemClock.elapsedRealtime() }
                 .subscribe({
                     user.isSigned = it.signed

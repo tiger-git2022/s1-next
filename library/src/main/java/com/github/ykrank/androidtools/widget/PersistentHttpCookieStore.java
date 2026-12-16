@@ -85,6 +85,16 @@ public final class PersistentHttpCookieStore implements CookieStore {
 
         boolean isUriNew = false;
         uri = cookiesUri(uri);
+        String uriString = uriString(uri);
+        SharedPreferences.Editor editor = cookieSP.edit();
+
+        // Fork: 清理同槽位（同名且归属同一主域，忽略前导点与路径差异）的旧 Cookie，
+        // 避免 WebView 同步与服务端 Set-Cookie 混用 ".stage1st.com" / "stage1st.com" 产生重复条目
+        removeConflictingCookiesLocked(uri, httpCookie, editor);
+
+        Set<String> cookiesName = new HashSet<>(cookieSP.getStringSet(uriString,
+                Collections.emptySet()));
+
         List<HttpCookie> cookies = map.get(uri);
         if (cookies == null) {
             cookies = new ArrayList<>();
@@ -92,12 +102,9 @@ public final class PersistentHttpCookieStore implements CookieStore {
 
             isUriNew = true;
         } else {
-            cookies.remove(httpCookie);
+            removeSameNameInBucketLocked(uriString, cookies, httpCookie, cookiesName, editor);
         }
         cookies.add(httpCookie);
-
-        String uriString = uriString(uri);
-        SharedPreferences.Editor editor = cookieSP.edit();
 
         if (isUriNew) {
             // add new cookie's URL string
@@ -109,14 +116,82 @@ public final class PersistentHttpCookieStore implements CookieStore {
         }
 
         // add corresponding cookies
-        Set<String> cookiesName = new HashSet<>(cookieSP.getStringSet(uriString,
-                Collections.emptySet()));
         String cookieNameWithUri = uriString + httpCookie.getName();
         cookiesName.add(cookieNameWithUri);
 
         editor.putStringSet(uriString, cookiesName);
         editor.putString(cookieNameWithUri, encodeCookie(httpCookie));
         editor.apply();
+    }
+
+    private void removeSameNameInBucketLocked(
+            String uriString,
+            List<HttpCookie> cookies,
+            HttpCookie incoming,
+            Set<String> cookiesName,
+            SharedPreferences.Editor editor
+    ) {
+        for (Iterator<HttpCookie> i = cookies.iterator(); i.hasNext(); ) {
+            HttpCookie existing = i.next();
+            if (existing.equals(incoming) || existing.getName().equalsIgnoreCase(incoming.getName())) {
+                i.remove();
+                if (!existing.getName().equals(incoming.getName())) {
+                    String staleKey = uriString + existing.getName();
+                    cookiesName.remove(staleKey);
+                    editor.remove(staleKey);
+                }
+            }
+        }
+    }
+
+    private void removeConflictingCookiesLocked(
+            @Nullable URI targetUri,
+            HttpCookie incoming,
+            SharedPreferences.Editor editor
+    ) {
+        String incomingDomain = normalizeDomain(incoming.getDomain());
+        if (incomingDomain.isEmpty()) {
+            return;
+        }
+        for (Map.Entry<URI, List<HttpCookie>> entry : map.entrySet()) {
+            URI entryUri = entry.getKey();
+            if (targetUri == null ? entryUri == null : targetUri.equals(entryUri)) {
+                continue;
+            }
+            List<HttpCookie> entryCookies = entry.getValue();
+            if (entryCookies == null || entryCookies.isEmpty()) {
+                continue;
+            }
+            String entryUriString = uriString(entryUri);
+            Set<String> cookiesName = null;
+            for (Iterator<HttpCookie> i = entryCookies.iterator(); i.hasNext(); ) {
+                HttpCookie existing = i.next();
+                if (existing.getName().equalsIgnoreCase(incoming.getName())
+                        && incomingDomain.equalsIgnoreCase(normalizeDomain(existing.getDomain()))) {
+                    i.remove();
+                    if (cookiesName == null) {
+                        cookiesName = new HashSet<>(cookieSP.getStringSet(entryUriString, Collections.emptySet()));
+                    }
+                    String staleKey = entryUriString + existing.getName();
+                    cookiesName.remove(staleKey);
+                    editor.remove(staleKey);
+                }
+            }
+            if (cookiesName != null) {
+                editor.putStringSet(entryUriString, cookiesName);
+            }
+        }
+    }
+
+    private static String normalizeDomain(@Nullable String domain) {
+        if (domain == null) {
+            return "";
+        }
+        String trimmed = domain.trim();
+        while (trimmed.startsWith(".")) {
+            trimmed = trimmed.substring(1);
+        }
+        return trimmed;
     }
 
     @Nullable
@@ -143,23 +218,29 @@ public final class PersistentHttpCookieStore implements CookieStore {
         }
 
         List<HttpCookie> result = new ArrayList<>();
+        // Fork: 优先查找规范化 host 桶，并按同名去重，避免历史升级残留的重复 Cookie 随请求发给 WAF
+        URI normalizedUri = cookiesUri(uri);
+        Set<String> seenNames = new HashSet<>();
 
         // get cookies associated with given URI. If none, returns an empty list
-        List<HttpCookie> cookiesForUri = map.get(uri);
+        List<HttpCookie> cookiesForUri = map.get(normalizedUri != null ? normalizedUri : uri);
         if (cookiesForUri != null) {
             for (Iterator<HttpCookie> i = cookiesForUri.iterator(); i.hasNext(); ) {
                 HttpCookie cookie = i.next();
                 if (cookie.hasExpired()) {
                     i.remove(); // remove expired cookies
                 } else {
-                    result.add(cookie);
+                    String key = cookie.getName().toLowerCase();
+                    if (seenNames.add(key)) {
+                        result.add(cookie);
+                    }
                 }
             }
         }
 
         // get all cookies that domain matches the URI
         for (Map.Entry<URI, List<HttpCookie>> entry : map.entrySet()) {
-            if (uri.equals(entry.getKey())) {
+            if (normalizedUri != null ? normalizedUri.equals(entry.getKey()) : uri.equals(entry.getKey())) {
                 continue; // skip the given URI; we've already handled it
             }
             List<HttpCookie> entryCookies = entry.getValue();
@@ -170,7 +251,7 @@ public final class PersistentHttpCookieStore implements CookieStore {
                 }
                 if (cookie.hasExpired()) {
                     i.remove(); // remove expired cookies
-                } else if (!result.contains(cookie)) {
+                } else if (!result.contains(cookie) && seenNames.add(cookie.getName().toLowerCase())) {
                     result.add(cookie);
                 }
             }

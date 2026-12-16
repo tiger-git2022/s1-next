@@ -37,7 +37,8 @@ class NoticeCheckTask(private val mEventBus: EventBus, private val mS1Service: S
     private fun startCheckNotice() {
         checking = true
         try {
-            mS1Service.getPmGroups(1)
+            // Fork: 后台静默查私信使用静默头，避免回前台瞬间主动抢弹 WAF 验证页
+            mS1Service.getPmGroupsSilent(1)
                     .compose(RxJavaUtil.iOSingleTransformer())
                     .doAfterTerminate { lastCheckTime = SystemClock.elapsedRealtime() }
                     .subscribe({ mEventBus.post(NoticeRefreshEvent::class.java, NoticeRefreshEvent(it.data?.hasNew(), null)) }, L::e)

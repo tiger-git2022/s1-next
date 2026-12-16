@@ -11,12 +11,14 @@ import me.ykrank.s1next.data.api.model.wrapper.AccountResultWrapper
 import me.ykrank.s1next.data.api.model.wrapper.BaseDataWrapper
 import me.ykrank.s1next.data.api.model.wrapper.BaseResultWrapper
 import me.ykrank.s1next.data.api.model.wrapper.PmsWrapper
+import me.ykrank.s1next.widget.waf.WafVerifyInterceptor
 import retrofit2.Response
 import retrofit2.http.Field
 import retrofit2.http.FieldMap
 import retrofit2.http.FormUrlEncoded
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.Headers
 import retrofit2.http.POST
 import retrofit2.http.Query
 
@@ -120,6 +122,11 @@ interface S1Service {
     //region PM
     @GET(ApiHome.URL_PM_LIST)
     fun getPmGroups(@Query("page") page: Int): Single<BaseDataWrapper<PmGroups>>
+
+    // Fork: 后台静默查私信，触发 WAF 时不主动弹验证页
+    @Headers("${WafVerifyInterceptor.HEADER_SILENT_WAF}: 1")
+    @GET(ApiHome.URL_PM_LIST)
+    fun getPmGroupsSilent(@Query("page") page: Int): Single<BaseDataWrapper<PmGroups>>
 
     @GET(ApiHome.URL_PM_VIEW_LIST)
     fun getPmList(@Query("touid") toUid: String?, @Query("page") page: Int): Single<PmsWrapper>
@@ -246,6 +253,11 @@ interface S1Service {
 
     @GET(ApiMember.URL_AUTO_SIGN)
     fun autoSign(@Query("formhash") authenticityToken: String?): Single<String>
+
+    // Fork: 后台静默签到，触发 WAF 时不主动弹验证页
+    @Headers("${WafVerifyInterceptor.HEADER_SILENT_WAF}: 1")
+    @GET(ApiMember.URL_AUTO_SIGN)
+    fun autoSignSilent(@Query("formhash") authenticityToken: String?): Single<String>
 
     @FormUrlEncoded
     @POST(ApiForum.URL_VOTE)
